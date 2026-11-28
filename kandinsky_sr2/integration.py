@@ -284,6 +284,8 @@ def load_model(
 ) -> comfy.model_patcher.CoreModelPatcher:
     """Load a Kandinsky-ImageSR-2.0 checkpoint into a native ComfyUI CoreModelPatcher."""
     ckpt_path = Path(path)
+    if ckpt_path.suffix.lower() == ".gguf":
+        return load_gguf_model(ckpt_path, compute_dtype, fast_gelu_fusion, exact_mode)
     _preflight_safetensors_header(ckpt_path)
 
     sd, metadata = comfy.utils.load_torch_file(str(ckpt_path), return_metadata=True)
@@ -341,4 +343,116 @@ def load_model(
         raise ValueError(
             f"Unexpected state dict mismatch (missing={missing[:5]}, unexpected={unexpected[:5]})"
         )
+    return patcher
+
+
+def load_gguf_model(path, compute_dtype=None, fast_gelu_fusion=False, exact_mode=False):
+    """Load Kandinsky ImageSR 2 GGUF via the installed ComfyUI-GGUF backend."""
+    import sys
+    import warnings
+    import gguf
+
+    # Resolve already-imported backend files by their real path. The ComfyUI
+    # custom-node loader may use a package name other than the folder name.
+    backend = Path(__file__).resolve().parents[2] / "ComfyUI-GGUF"
+    modules = {
+        Path(m.__file__).stem: m
+        for m in tuple(sys.modules.values())
+        if getattr(m, "__file__", None)
+        and Path(m.__file__).resolve().parent == backend.resolve()
+    }
+    if not all(k in modules for k in ("ops", "loader", "nodes")):
+        raise RuntimeError(
+            "ComfyUI-GGUF backend modules not found: " + str(list(modules))
+        )
+    ops, loader, nodes = (modules[k] for k in ("ops", "loader", "nodes"))
+
+    reader = gguf.GGUFReader(str(path))
+    if loader.get_field(reader, "general.architecture", str) != "kandinsky-imagesr2":
+        raise ValueError("Expected kandinsky-imagesr2 GGUF architecture")
+
+    metadata = loader.get_gguf_metadata(reader)
+    sd = {}
+    packed = []
+    for t in reader.tensors:
+        shape = loader.get_orig_shape(reader, t.name)
+        if shape is None:
+            shape = torch.Size(tuple(int(v) for v in reversed(t.shape)))
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                "ignore", message="The given NumPy array is not writable"
+            )
+            data = torch.from_numpy(t.data)
+        if t.tensor_type in (
+            gguf.GGMLQuantizationType.F32,
+            gguf.GGMLQuantizationType.F16,
+        ):
+            sd[t.name] = data.reshape(shape)
+        else:
+            if (
+                not t.name.endswith(".weight")
+                or len(shape) != 2
+                or not t.tensor_type.name.startswith("Q")
+            ):
+                raise ValueError(
+                    f"Unsupported packed tensor: {t.name} ({t.tensor_type})"
+                )
+            sd[t.name] = ops.GGMLTensor(
+                data, tensor_type=t.tensor_type, tensor_shape=shape
+            )
+            packed.append(t.name)
+
+    if packed:
+        sd[max(packed, key=lambda k: sd[k].numel())].is_largest_weight = True
+
+    sd = _strip_prefix(sd)
+    config = infer_model_config(
+        sd, metadata=metadata, fast_gelu_fusion=False, exact_mode=exact_mode
+    )
+    load_device = comfy.model_management.get_torch_device()
+    offload_device = comfy.model_management.unet_offload_device()
+    dtype = compute_dtype or comfy.model_management.unet_dtype(
+        device=load_device,
+        supported_dtypes=KandinskyImageSR2Config.supported_inference_dtypes,
+    )
+
+    class Linear(ops.GGMLOps.Linear):
+        comfy_force_forward = True
+        dequant_dtype = None
+        patch_dtype = None
+
+        def forward(self, input):
+            weight, bias = self.cast_bias_weight(input)
+            return F.linear(input, weight, bias)
+
+    class Operations(comfy.ops.manual_cast):
+        pass
+
+    Operations.Linear = Linear
+    cfg = KandinskyImageSR2Config(config)
+    cfg.set_inference_dtype(dtype, None)
+    cfg.custom_operations = Operations
+    model = KandinskyImageSR2Model(cfg, device=offload_device)
+
+    # GGML Linear allocates no parameters until state dict loading.
+    # Validate intended logical weight dimensions before assignment.
+    for name, layer in model.diffusion_model.named_modules():
+        if isinstance(layer, Linear):
+            key = name + ".weight"
+            if key not in sd or tuple(sd[key].shape) != (
+                layer.out_features, layer.in_features
+            ):
+                raise ValueError(f"Missing or invalid linear weight: {key}")
+
+    model.diffusion_model.load_state_dict(sd, strict=True, assign=True)
+    patcher = nodes.GGUFModelPatcher(
+        model, load_device=load_device, offload_device=offload_device
+    )
+    patcher.model_options.setdefault("transformer_options", {})[
+        "prefetch_dynamic_vbars"
+    ] = False
+    logging.info(
+        "Kandinsky ImageSR2 GGUF: loaded %d packed tensors; native tables preserved",
+        len(packed),
+    )
     return patcher
