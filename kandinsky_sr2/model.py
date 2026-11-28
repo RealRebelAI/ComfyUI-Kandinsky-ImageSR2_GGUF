@@ -957,6 +957,7 @@ class KandinskyImageSR2Transformer(nn.Module):
         if (
             _model_prefetch is not None
             and x.device.type == "cuda"
+            and not getattr(self.visual_embeddings.in_layer, "comfy_force_forward", False)
             and opts.get("prefetch_dynamic_vbars", True)
         ):
             prefetch_opts = dict(opts)
