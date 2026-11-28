@@ -30,8 +30,8 @@ class KandinskyImageSR2Loader(io.ComfyNode):
             inputs=[
                 io.Combo.Input(
                     "model_name",
-                    options=folder_paths.get_filename_list("diffusion_models"),
-                    tooltip="Kandinsky-ImageSR-2.0 .safetensors checkpoint in models/diffusion_models/.",
+                    options=sorted(set(folder_paths.get_filename_list("diffusion_models") + (folder_paths.get_filename_list("unet_gguf") if "unet_gguf" in folder_paths.folder_names_and_paths else []))),
+                    tooltip="Kandinsky-ImageSR-2.0 .safetensors or .gguf checkpoint in models/diffusion_models/.",
                 ),
                 io.Combo.Input(
                     "compute_dtype",
@@ -63,7 +63,7 @@ class KandinskyImageSR2Loader(io.ComfyNode):
     ):
         if compute_dtype not in _COMPUTE_DTYPES:
             raise ValueError(f"Unsupported compute_dtype: {compute_dtype!r}")
-        model_path = folder_paths.get_full_path_or_raise("diffusion_models", model_name)
+        model_path = folder_paths.get_full_path_or_raise("unet_gguf" if model_name.lower().endswith(".gguf") else "diffusion_models", model_name)
         patcher = load_model(
             model_path,
             compute_dtype=_COMPUTE_DTYPES[compute_dtype],
